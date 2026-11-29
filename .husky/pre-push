@@ -1,0 +1,2 @@
+# Fast gate (no Docker needed): only what your branch touched. The full ladder is `pnpm verify`.
+pnpm prepush

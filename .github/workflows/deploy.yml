@@ -1,0 +1,562 @@
+name: CI & Deploy
+
+# Single pipeline.
+#
+# Flow:
+#   feature/* push, PR   -> checks (+ integration tests on an ephemeral Neon branch if API changed)
+#   push to staging      -> checks -> integration -> migrate & seed staging -> deploy -> wait for new version -> smoke test
+#   manual dispatch      -> validate + pin staging SHA -> approval -> migrate prod -> deploy that SHA
+#                           -> wait for new version -> smoke test -> fast-forward main to that SHA
+
+on:
+  push:
+    branches:
+      [feature/**, fix/**, chore/**, docs/**, refactor/**, staging, main]
+  pull_request:
+    types: [opened, reopened, synchronize]
+  workflow_dispatch:
+    inputs:
+      promote_to_main:
+        description: "Promote staging -> production"
+        type: boolean
+        default: false
+      confirm:
+        description: 'Type "DEPLOY" to confirm you mean to promote to production'
+        type: string
+        required: true
+
+# Production promotes get their own group and are never cancelled.
+# Staging pushes queue (latest pending run wins) instead of cancelling a run mid-migration.
+# Only feature/PR runs are cancelled when superseded.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && 'production-promote' || format('{0}-{1}-{2}', github.workflow, github.event_name, github.head_ref || github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/feature/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # CI: feature/*, PRs, staging, main (Runs fast: pure static & unit tests, zero containers)
+  # ---------------------------------------------------------------------------
+  checks:
+    name: Lint, Typecheck, Unit Tests
+    timeout-minutes: 15
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      api_changed: ${{ steps.filter.outputs.api }}
+      web_changed: ${{ steps.filter.outputs.web }}
+      admin_changed: ${{ steps.filter.outputs.admin }}
+    steps:
+      - name: Prevent direct PRs to main
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        run: |
+          echo "::error::Direct Pull Requests targeting 'main' are forbidden. All work must PR into 'staging'. Production is promoted strictly from staging via the GitHub Actions promotion pipeline (workflow_dispatch)."
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed apps
+        id: filter
+        uses: dorny/paths-filter@v4
+        with:
+          base: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main') && github.event.before || '' }}
+          ref: ${{ github.sha }}
+          filters: |
+            shared: &shared
+              - 'packages/**'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'turbo.json'
+              - 'scripts/ci/**'
+              - '.github/workflows/**'
+            api:
+              - *shared
+              - 'apps/api/**'
+            web:
+              - *shared
+              - 'apps/web/**'
+            admin:
+              - *shared
+              - 'apps/admin/**'
+
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @afritrade/shared build
+      - run: pnpm --filter api db:generate
+      - run: bash scripts/ci/policy-checks.sh
+      - run: node scripts/ci/check-migrations.mjs
+      - run: pnpm run lint
+      - run: pnpm run typecheck
+      - run: pnpm test
+
+  # ---------------------------------------------------------------------------
+  # Integration tests on a throwaway Neon branch (Lightning fast, ephemeral)
+  # Runs for feature pushes, PRs and staging pushes whenever API / shared changed.
+  # ---------------------------------------------------------------------------
+  integration:
+    name: Integration Tests (ephemeral Neon branch)
+    needs: checks
+    timeout-minutes: 15
+    if: needs.checks.outputs.api_changed == 'true' && vars.NEON_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      NEON_BRANCH: ci/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Safety net expiry (1 day)
+        run: echo "EXPIRES_AT=$(date -u --date '+1 day' +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
+
+      - name: Create Neon branch
+        id: neon
+        uses: neondatabase/create-branch-action@v6
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          parent_branch: ${{ vars.NEON_CI_PARENT_BRANCH || 'staging' }}
+          branch_name: ${{ env.NEON_BRANCH }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+          expires_at: ${{ env.EXPIRES_AT }}
+
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @afritrade/shared build
+      - run: pnpm --filter api db:generate
+
+      - name: Run migrations on ephemeral Neon DB
+        run: pnpm run migrate:deploy
+        env:
+          DATABASE_URL: ${{ steps.neon.outputs.db_url }}
+
+      - name: Run integration tests
+        run: pnpm --filter api test:integration
+        env:
+          DATABASE_URL: ${{ steps.neon.outputs.db_url }}
+
+      - name: Post schema diff to PR
+        if: github.event_name == 'pull_request'
+        uses: neondatabase/schema-diff-action@v1
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          compare_branch: ${{ env.NEON_BRANCH }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+
+      - name: Delete Neon branch
+        if: always() && steps.neon.outputs.branch_id != ''
+        uses: neondatabase/delete-branch-action@v3
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          branch: ${{ steps.neon.outputs.branch_id }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+
+  # ---------------------------------------------------------------------------
+  # Staging: push to staging only
+  # ---------------------------------------------------------------------------
+  migrate-staging:
+    name: Migrate & Seed Staging DB
+    needs: [checks, integration]
+    timeout-minutes: 10
+    if: |
+      !cancelled() &&
+      github.event_name == 'push' && github.ref == 'refs/heads/staging' &&
+      needs.checks.result == 'success' &&
+      (needs.integration.result == 'success' || needs.integration.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @afritrade/shared build
+      - run: pnpm --filter api db:generate
+
+      # Use the DIRECT (unpooled) Neon connection string for migrations
+      - name: Run migrations
+        run: pnpm run migrate:deploy
+        env:
+          DATABASE_URL: ${{ secrets.NEON_STAGING_URL }}
+
+      - name: Seed database (reference data & demo accounts)
+        run: pnpm run seed
+        env:
+          DATABASE_URL: ${{ secrets.NEON_STAGING_URL }}
+          SEED_DEMO_PASSWORD: ${{ secrets.SMOKE_BUYER_PASSWORD || 'Demo12345!' }}
+
+  deploy-api-staging:
+    name: Deploy API (staging)
+    needs: [checks, migrate-staging]
+    timeout-minutes: 15
+    if: |
+      !cancelled() &&
+      needs.checks.result == 'success' &&
+      needs.migrate-staging.result == 'success' &&
+      (needs.checks.outputs.api_changed == 'true' || github.ref == 'refs/heads/staging')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Trigger Render deploy of this exact commit
+        env:
+          HOOK: ${{ secrets.RENDER_STAGING_DEPLOY_HOOK }}
+          SHA: ${{ github.sha }}
+        run: bash scripts/ci/render-deploy.sh "$HOOK" "$SHA"
+      - name: Wait until the new version is live
+        env:
+          SHA: ${{ github.sha }}
+          HEALTH_URL: ${{ vars.STAGING_API_URL }}/api/health
+        run: bash scripts/ci/wait-for-version.sh "$HEALTH_URL" "$SHA" 600
+
+  deploy-web-staging:
+    name: Deploy Web (staging)
+    needs: [checks, migrate-staging]
+    timeout-minutes: 15
+    if: |
+      !cancelled() &&
+      needs.checks.result == 'success' &&
+      needs.migrate-staging.result == 'success' &&
+      (needs.checks.outputs.web_changed == 'true' || github.ref == 'refs/heads/staging')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @afritrade/shared build
+      - name: Deploy preview to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID || secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID_WEB || secrets.VERCEL_PROJECT_ID_WEB }}
+          STABLE_URL: ${{ vars.STAGING_WEB_URL }}
+          NEXT_PUBLIC_APP_URL: ${{ vars.STAGING_WEB_URL }}
+          NEXT_PUBLIC_API_URL: ${{ vars.STAGING_API_URL }}
+          NEXT_PUBLIC_APP_ENV: staging
+        run: bash scripts/ci/vercel-deploy.sh apps/web preview "$STABLE_URL"
+
+  deploy-admin-staging:
+    name: Deploy Admin (staging)
+    needs: [checks, migrate-staging, deploy-web-staging]
+    timeout-minutes: 15
+    if: |
+      !cancelled() &&
+      needs.checks.result == 'success' &&
+      needs.migrate-staging.result == 'success' &&
+      (needs.deploy-web-staging.result == 'success' || needs.deploy-web-staging.result == 'skipped') &&
+      (needs.checks.outputs.admin_changed == 'true' || github.ref == 'refs/heads/staging')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - id: exists
+        run: test -f "apps/admin/package.json" && echo "ok=true" >> "$GITHUB_OUTPUT" || echo "Admin app not found, skipping"
+      - if: steps.exists.outputs.ok == 'true'
+        uses: pnpm/action-setup@v5
+      - if: steps.exists.outputs.ok == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: "pnpm"
+      - if: steps.exists.outputs.ok == 'true'
+        run: pnpm install --frozen-lockfile && pnpm --filter @afritrade/shared build
+      - if: steps.exists.outputs.ok == 'true'
+        name: Deploy preview to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID || secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID_ADMIN || secrets.VERCEL_PROJECT_ID_ADMIN }}
+          STABLE_URL: ${{ vars.STAGING_ADMIN_URL }}
+          NEXT_PUBLIC_APP_URL: ${{ vars.STAGING_ADMIN_URL }}
+          NEXT_PUBLIC_API_URL: ${{ vars.STAGING_API_URL }}
+          NEXT_PUBLIC_APP_ENV: staging
+        run: bash scripts/ci/vercel-deploy.sh apps/admin preview "$STABLE_URL"
+
+  smoke-test-staging:
+    name: Smoke Test (staging)
+    needs:
+      [
+        migrate-staging,
+        deploy-api-staging,
+        deploy-web-staging,
+        deploy-admin-staging,
+      ]
+    timeout-minutes: 10
+    if: |
+      !cancelled() &&
+      needs.migrate-staging.result == 'success' &&
+      !contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Run staging smoke tests with auth rotation & RTR verification
+        run: node scripts/ci/smoke-test.mjs --env=staging --auth
+        env:
+          API_URL: ${{ vars.STAGING_API_URL }}
+          WEB_URL: ${{ vars.STAGING_WEB_URL }}
+          ADMIN_URL: ${{ vars.STAGING_ADMIN_URL }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+          SMOKE_BUYER_PASSWORD: ${{ secrets.SMOKE_BUYER_PASSWORD || 'Demo12345!' }}
+
+  # ---------------------------------------------------------------------------
+  # Production: manual dispatch only
+  # ---------------------------------------------------------------------------
+  resolve-release:
+    name: Validate & Pin Release SHA
+    if: github.event_name == 'workflow_dispatch'
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Validate inputs (fail loudly, don't silently skip)
+        env:
+          PROMOTE: ${{ inputs.promote_to_main }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [ "$PROMOTE" != "true" ] || [ "$CONFIRM" != "DEPLOY" ]; then
+            echo "::error::Set promote_to_main=true and type DEPLOY in confirm."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v5
+        with:
+          ref: staging
+          fetch-depth: 0
+
+      - name: Pin the SHA being released
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: main must be an ancestor of staging (fast-forward only)
+        run: |
+          git merge-base --is-ancestor origin/main HEAD || {
+            echo "::error::main has commits that are not in staging. Reconcile before promoting."
+            exit 1
+          }
+
+      - name: Require a green staging run for this exact SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.sha.outputs.sha }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+        run: |
+          ok=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW_NAME" \
+            --branch staging --event push --status success --limit 50 \
+            --json headSha --jq "[.[] | select(.headSha == \"$SHA\")] | length")
+          if [ "$ok" -lt 1 ]; then
+            echo "::error::No successful staging pipeline run found for $SHA."
+            exit 1
+          fi
+
+  request-production-approval:
+    name: Require Manual Approval
+    needs: resolve-release
+    if: vars.PRODUCTION_APPROVERS != ''
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: Wait for approval
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.token }}
+          approvers: ${{ vars.PRODUCTION_APPROVERS }}
+          minimum-approvals: 1
+          issue-title: "Approve production promote of ${{ needs.resolve-release.outputs.sha }} by @${{ github.actor }}"
+          issue-body: |
+            **${{ github.actor }}** requested a production promote of staging commit
+            `${{ needs.resolve-release.outputs.sha }}`.
+
+            Comment `approved` to proceed, or `denied` to cancel.
+          exclude-workflow-initiator-as-approver: false
+
+  migrate-production:
+    name: Migrate Production DB
+    needs: [resolve-release, request-production-approval]
+    timeout-minutes: 10
+    if: |
+      !cancelled() &&
+      needs.resolve-release.result == 'success' &&
+      (needs.request-production-approval.result == 'success' || needs.request-production-approval.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve-release.outputs.sha }}
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @afritrade/shared build
+      - run: pnpm --filter api db:generate
+      # Use the DIRECT (unpooled) Neon connection string for migrations
+      - name: Run migrations
+        run: pnpm run migrate:deploy
+        env:
+          DATABASE_URL: ${{ secrets.NEON_PRODUCTION_URL }}
+
+      - name: Seed database (reference data & demo accounts)
+        run: pnpm run seed
+        env:
+          DATABASE_URL: ${{ secrets.NEON_PRODUCTION_URL }}
+          SEED_DEMO_PASSWORD: ${{ secrets.SMOKE_BUYER_PASSWORD || 'Demo12345!' }}
+
+  deploy-api-production:
+    name: Deploy API (production)
+    needs: [resolve-release, migrate-production]
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve-release.outputs.sha }}
+      - name: Trigger Render deploy of the pinned commit
+        env:
+          HOOK: ${{ secrets.RENDER_PRODUCTION_DEPLOY_HOOK }}
+          SHA: ${{ needs.resolve-release.outputs.sha }}
+        run: bash scripts/ci/render-deploy.sh "$HOOK" "$SHA"
+
+      - name: Wait until the new version is live
+        env:
+          SHA: ${{ needs.resolve-release.outputs.sha }}
+          HEALTH_URL: ${{ vars.PRODUCTION_API_URL }}/api/health
+        run: bash scripts/ci/wait-for-version.sh "$HEALTH_URL" "$SHA" 600
+
+  deploy-web-production:
+    name: Deploy Web (production)
+    needs: [resolve-release, migrate-production]
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve-release.outputs.sha }}
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @afritrade/shared build
+      - name: Deploy production to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID || secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID_WEB || secrets.VERCEL_PROJECT_ID_WEB }}
+          NEXT_PUBLIC_APP_URL: ${{ vars.PRODUCTION_WEB_URL }}
+          NEXT_PUBLIC_API_URL: ${{ vars.PRODUCTION_API_URL }}
+          NEXT_PUBLIC_APP_ENV: production
+        run: bash scripts/ci/vercel-deploy.sh apps/web production
+
+  deploy-admin-production:
+    name: Deploy Admin (production)
+    needs: [resolve-release, migrate-production, deploy-web-production]
+    timeout-minutes: 15
+    if: |
+      !cancelled() &&
+      needs.resolve-release.result == 'success' &&
+      needs.migrate-production.result == 'success' &&
+      (needs.deploy-web-production.result == 'success' || needs.deploy-web-production.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve-release.outputs.sha }}
+      - id: exists
+        run: test -f "apps/admin/package.json" && echo "ok=true" >> "$GITHUB_OUTPUT" || echo "Admin app not found, skipping"
+      - if: steps.exists.outputs.ok == 'true'
+        uses: pnpm/action-setup@v5
+      - if: steps.exists.outputs.ok == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: "pnpm"
+      - if: steps.exists.outputs.ok == 'true'
+        run: pnpm install --frozen-lockfile && pnpm --filter @afritrade/shared build
+      - if: steps.exists.outputs.ok == 'true'
+        name: Deploy production to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID || secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID_ADMIN || secrets.VERCEL_PROJECT_ID_ADMIN }}
+          NEXT_PUBLIC_APP_URL: ${{ vars.PRODUCTION_ADMIN_URL }}
+          NEXT_PUBLIC_API_URL: ${{ vars.PRODUCTION_API_URL }}
+          NEXT_PUBLIC_APP_ENV: production
+        run: bash scripts/ci/vercel-deploy.sh apps/admin production
+
+  smoke-test-production:
+    name: Smoke Test (production, read-only)
+    needs:
+      [
+        resolve-release,
+        deploy-api-production,
+        deploy-web-production,
+        deploy-admin-production,
+      ]
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve-release.outputs.sha }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # Strictly READ-ONLY in production
+      - run: node scripts/ci/smoke-test.mjs --env=production
+        env:
+          API_URL: ${{ vars.PRODUCTION_API_URL }}
+          WEB_URL: ${{ vars.PRODUCTION_WEB_URL }}
+          ADMIN_URL: ${{ vars.PRODUCTION_ADMIN_URL }}
+          EXPECTED_COMMIT: ${{ needs.resolve-release.outputs.sha }}
+
+  # Only after production is verified, move main to the released SHA.
+  promote-main:
+    name: Fast-forward main
+    needs: [resolve-release, smoke-test-production]
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve-release.outputs.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.PROMOTE_TOKEN || secrets.GITHUB_TOKEN }}
+      - name: Fast-forward main (non-force; fails if main diverged)
+        env:
+          SHA: ${{ needs.resolve-release.outputs.sha }}
+        run: git push origin "${SHA}:refs/heads/main"
