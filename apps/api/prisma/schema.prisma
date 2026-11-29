@@ -1,0 +1,798 @@
+// =============================================================================
+// AfriTrade Connect — UNIFIED SCHEMA (existing + new)
+// See docs/product/04-Backend-Schemas.md & AfriTrade-Unified-Schema.md
+// Nothing time/limit/price related is hardcoded: see PlatformSetting + SubscriptionPlan.
+// Money in NEW tables = BigInt minor units (RULES §1). Existing Decimal(14,2) columns
+// are left as-is for now (see section 8, "Money consistency").
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ----------------------------------------------------------------------------
+// ENUMS (kept small & stable; extensible lists like ticket reasons, units,
+// and vehicle types use String in DB + strict constant maps in packages/shared)
+// ----------------------------------------------------------------------------
+
+enum Role {                       // [CHANGED] + LOGISTICS
+  BUYER
+  SUPPLIER
+  LOGISTICS
+  ADMIN
+}
+
+enum AccountStatus {              // [NEW]
+  ACTIVE
+  SUSPENDED
+  BLACKLISTED
+}
+
+enum TrustLevel {                 // [NEW] drives photo/requirement moderation
+  NEW                             // every post goes to admin review
+  VERIFIED                        // email + phone verified, still reviewed
+  TRUSTED                         // posts publish instantly (thresholds in PlatformSetting)
+}
+
+enum KybStatus {                  // [EXISTING]
+  NOT_SUBMITTED
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum KybDocumentType {            // [EXISTING]
+  CERTIFICATE_OF_INCORPORATION
+  TAX_CLEARANCE_CERTIFICATE
+  DIRECTOR_ID
+  PROOF_OF_ADDRESS
+  OTHER
+}
+
+enum OrderStatus {                // [CHANGED] + seller/logistics/dispute states (one-way bid approval)
+  ORDER_PLACED
+  PAYMENT_PENDING
+  PAYMENT_CONFIRMED
+  PREPARING                       // seller
+  READY_FOR_PICKUP                // seller
+  LOGISTICS_ASSIGNED
+  PICKED_UP                       // logistics provider
+  IN_TRANSIT                      // logistics provider
+  CUSTOMS                         // logistics provider
+  DELIVERED                       // logistics provider
+  COMPLETED                       // buyer confirms receipt (or auto after config window)
+  CANCELLED
+  DISPUTED
+}
+
+enum OrderSource {                // [NEW]
+  DIRECT                          // buyer ordered a listed product (uses OrderItem[])
+  BID                             // created from an accepted bid (no OrderItem rows)
+}
+
+enum PaymentProviderType {        // [EXISTING]
+  MOCK
+  PAYSTACK
+}
+
+enum PaymentStatus {              // [EXISTING]
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+enum PaymentPurpose {             // [NEW] a payment pays for an order OR a subscription
+  ORDER
+  SUBSCRIPTION
+}
+
+enum LedgerEntryType {            // [EXISTING]
+  CHARGE_SUCCEEDED
+  REFUND
+}
+
+enum RequirementStatus {          // [NEW]
+  PENDING_REVIEW                  // new/unverified buyers: waiting for admin
+  OPEN                            // visible, accepting bids
+  AWARDED                         // buyer accepted a bid -> order created immediately
+  EXPIRED                         // past expiresAt (buyer can still renew/republish)
+  CANCELLED
+  REJECTED                        // admin rejected in moderation
+}
+
+enum BidStatus {                  // [NEW]
+  SUBMITTED
+  WITHDRAWN                       // seller withdrew before buyer acceptance
+  REJECTED                        // buyer explicitly rejected
+  ACCEPTED                        // buyer accepted -> order created immediately
+  NOT_SELECTED                    // another bid was accepted
+  EXPIRED                         // bid validity window passed
+}
+
+enum MediaModerationStatus {      // [NEW]
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum SubscriptionStatus {         // [NEW]
+  PENDING_PAYMENT
+  ACTIVE
+  EXPIRED
+  CANCELLED
+}
+
+enum UnlockSource {               // [NEW] what the user was looking at when they unlocked
+  LISTING
+  REQUIREMENT
+  BID
+  PROFILE
+}
+
+enum AssignmentStatus {           // [NEW]
+  ACTIVE                          // chosen, waiting for provider
+  ACCEPTED                        // provider accepted the job
+  DECLINED                        // provider declined
+  REPLACED                        // seller/admin chose someone else
+}
+
+enum TicketStatus {               // [NEW]
+  OPEN
+  IN_REVIEW
+  RESOLVED
+  DISMISSED
+}
+
+// ----------------------------------------------------------------------------
+// REFERENCE DATA (country/currency/categories/units/vehicles are data, not code)
+// ----------------------------------------------------------------------------
+
+model Country {                   // [CHANGED] + new back-relations
+  id                  String                 @id @default(uuid())
+  name                String                 @unique
+  isoCode             String                 @unique
+  users               User[]
+  businesses          BusinessProfile[]
+  requirementsDest    Requirement[]          @relation("RequirementDestination")
+  corridorsOrigin     LogisticsCorridor[]    @relation("CorridorOrigin")
+  corridorsDest       LogisticsCorridor[]    @relation("CorridorDestination")
+  createdAt           DateTime               @default(now())
+}
+
+model Currency {                  // [CHANGED] + new back-relations
+  id                   String               @id @default(uuid())
+  code                 String               @unique
+  paymentProvider      PaymentProviderType  @default(MOCK)
+  minorUnitExponent    Int                  @default(2)
+  isLive               Boolean              @default(false)
+  users                User[]               @relation("UserPreferredCurrency")
+  products             Product[]
+  orders               Order[]
+  payments             Payment[]
+  paymentLedgerEntries PaymentLedgerEntry[]
+  subscriptionPlans    SubscriptionPlan[]
+  subscriptions        Subscription[]
+  requirements         Requirement[]
+  bids                 Bid[]
+  createdAt            DateTime             @default(now())
+}
+
+model ExchangeRate {              // [EXISTING]
+  id             String   @id @default(uuid())
+  baseCurrency   String   @default("USD")
+  targetCurrency String   @unique
+  ratePerUsd     Float
+  updatedAt      DateTime @default(now()) @updatedAt
+}
+
+model Category {                  // [NEW] idempotently pre-seeded (15–20+ categories) on deploy
+  id                String             @id @default(uuid())
+  slug              String             @unique
+  name              String
+  isActive          Boolean            @default(true)
+  sortOrder         Int                @default(0) // UI display priority (ascending); avoids forcing A–Z
+  products          Product[]
+  requirements      Requirement[]
+  businesses        BusinessCategory[]
+  createdAt         DateTime           @default(now())
+}
+
+model MeasureUnit {               // [NEW] standardized quantity units (TONNE, KG, BAG, CARTON...)
+  id            String        @id @default(uuid())
+  code          String        @unique              // validated against strict MEASURE_UNIT_CODES map in packages/shared
+  label         String                             // display name e.g. "Metric Tonne (t)"
+  isActive      Boolean       @default(true)
+  sortOrder     Int           @default(0)
+  requirements  Requirement[]
+}
+
+model VehicleType {               // [NEW] fleet body types (FLAT_BODY, SIDED_BODY, VANAGON, BUS, TRUCK, MINI_TRUCK...)
+  id         String       @id @default(uuid())
+  code       String       @unique                  // validated against strict VEHICLE_TYPE_CODES map in packages/shared
+  label      String
+  isActive   Boolean      @default(true)
+  sortOrder  Int          @default(0)
+  fleet      FleetEntry[]
+}
+
+model PlatformSetting {           // [NEW] EVERY duration/limit/threshold lives here
+  id           String   @id @default(uuid())
+  key          String   @unique   // e.g. bids.validity_days, logistics.assignment_window_hours
+  valueJson    Json               // validated on read & write via typed Zod registry in packages/shared
+  description  String?
+  updatedById  String?
+  updatedAt    DateTime @default(now()) @updatedAt
+}
+
+// ----------------------------------------------------------------------------
+// USERS, BUSINESS, KYB
+// ----------------------------------------------------------------------------
+
+model User {                      // [CHANGED]
+  id                  String           @id @default(uuid())
+  email               String           @unique
+  passwordHash        String
+  fullName            String
+  role                Role
+  status              AccountStatus    @default(ACTIVE)          // [NEW]
+  trustLevel          TrustLevel       @default(NEW)             // [NEW]
+  emailVerifiedAt     DateTime?                                  // [NEW]
+  phoneVerifiedAt     DateTime?                                  // [NEW]
+  phone               String?                                    // [NEW]
+  countryId           String
+  country             Country          @relation(fields: [countryId], references: [id])
+  preferredCurrencyId String?
+  preferredCurrency   Currency?        @relation("UserPreferredCurrency", fields: [preferredCurrencyId], references: [id])
+  businessProfile     BusinessProfile?
+  ordersPlaced        Order[]          @relation("BuyerOrders")
+  requirements        Requirement[]    @relation("RequirementBuyer")      // [NEW]
+  subscriptions       Subscription[]                                       // [NEW]
+  unlocksMade         ContactUnlock[]  @relation("Unlocker")              // [NEW]
+  unlocksReceived     ContactUnlock[]  @relation("UnlockTarget")          // [NEW]
+  mediaAssets         MediaAsset[]                                         // [NEW]
+  notifications       Notification[]                                       // [NEW]
+  ticketsReported     SupportTicket[]  @relation("TicketReporter")        // [NEW]
+  ticketsAgainst      SupportTicket[]  @relation("TicketReportedUser")    // [NEW]
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  @@index([email])
+  @@index([role, status])
+}
+
+model BusinessProfile {           // [CHANGED] used by suppliers AND logistics providers (same KYB flow)
+  id                       String                  @id @default(uuid())
+  userId                   String                  @unique
+  user                     User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessName             String
+  countryId                String
+  country                  Country                 @relation(fields: [countryId], references: [id])
+  contactPhone             String?
+  businessEmail            String?
+  businessAddress          String?
+  website                  String?
+  description              String?
+  primaryCategory          String?
+  registrationNumberHash   String?
+  registrationNumberMasked String?
+  taxIdHash                String?
+  taxIdMasked              String?
+  kybStatus                KybStatus               @default(NOT_SUBMITTED)
+  kybSubmittedAt           DateTime?
+  kybReviewedBy            String?
+  kybReviewedAt            DateTime?
+  kybRejectReason          String?
+  products                 Product[]
+  documents                KybDocument[]
+  categories               BusinessCategory[]                                  // [NEW] drives requirement alerts
+  bids                     Bid[]                                               // [NEW]
+  ordersSold               Order[]                 @relation("SellerOrders")  // [NEW]
+  logisticsProfile         LogisticsProviderProfile?                           // [NEW]
+  createdAt                DateTime                @default(now())
+  updatedAt                DateTime                @default(now()) @updatedAt
+
+  @@index([kybStatus])
+}
+
+model BusinessCategory {          // [NEW] categories a supplier sells (matching + Fair Use checks)
+  businessProfileId String
+  businessProfile   BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  categoryId        String
+  category          Category        @relation(fields: [categoryId], references: [id])
+
+  @@id([businessProfileId, categoryId])
+}
+
+model KybDocument {               // [EXISTING]
+  id                String          @id @default(uuid())
+  businessProfileId String
+  businessProfile   BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  documentType      KybDocumentType
+  fileName          String
+  mimeType          String
+  fileSizeBytes     Int
+  objectKey         String          @unique
+  uploadedById      String
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@index([businessProfileId])
+}
+
+// ----------------------------------------------------------------------------
+// MEDIA (single unified table for products, requirements, bids & ticket evidence)
+// ----------------------------------------------------------------------------
+
+model MediaAsset {                // [NEW] replaces ProductImage / RequirementImage / BidImage
+  id               String                @id @default(uuid())
+  ownerId          String
+  owner            User                  @relation(fields: [ownerId], references: [id])
+  objectKey        String                @unique
+  mimeType         String
+  fileSizeBytes    Int
+  width            Int?
+  height           Int?
+  sortOrder        Int                   @default(0) // ordering within a product/requirement/bid gallery
+  moderationStatus MediaModerationStatus @default(PENDING)
+  reviewedById     String?
+  reviewedAt       DateTime?
+  rejectReason     String?
+
+  // Nullable typed foreign keys (preserves real Postgres FKs, ON DELETE CASCADE & native Prisma relations)
+  // Raw SQL in migration: CHECK (num_nonnulls("productId", "requirementId", "bidId") <= 1)
+  productId        String?
+  product          Product?              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  requirementId    String?
+  requirement      Requirement?          @relation(fields: [requirementId], references: [id], onDelete: Cascade)
+  bidId            String?
+  bid              Bid?                  @relation(fields: [bidId], references: [id], onDelete: Cascade)
+  ticketMessages   TicketMessage[]
+
+  createdAt        DateTime              @default(now())
+
+  @@index([ownerId])
+  @@index([moderationStatus])
+  @@index([productId, sortOrder])
+  @@index([requirementId, sortOrder])
+  @@index([bidId, sortOrder])
+}
+
+// ----------------------------------------------------------------------------
+// MARKETPLACE LISTINGS (supply side — kept)
+// ----------------------------------------------------------------------------
+
+model Product {                   // [CHANGED] clean-slate Category FK + unified MediaAsset images
+  id                String          @id @default(uuid())
+  businessProfileId String
+  businessProfile   BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  name              String
+  description       String
+  categoryId        String                                   // [CHANGED] required FK -> Category.id (legacy text column dropped)
+  category          Category        @relation(fields: [categoryId], references: [id]) // UI filters by categoryId, displays category.name
+  price             Decimal         @db.Decimal(14, 2)
+  currencyId        String
+  currency          Currency        @relation(fields: [currencyId], references: [id])
+  imageUrl          String?                                  // legacy, replaced by MediaAsset
+  images            MediaAsset[]                             // [NEW] max controlled by media.max_images_per_post (5)
+  isActive          Boolean         @default(true)
+  orderItems        OrderItem[]
+  tickets           SupportTicket[]                          // [NEW]
+  createdAt         DateTime        @default(now())
+
+  @@index([categoryId])
+  @@index([isActive, createdAt])
+}
+
+// ----------------------------------------------------------------------------
+// REQUIREMENTS + BIDS (demand side — new)
+// ----------------------------------------------------------------------------
+
+model Requirement {               // [NEW] buyer's request, with photos + expiry renewal
+  id                   String             @id @default(uuid())
+  buyerId              String
+  buyer                User               @relation("RequirementBuyer", fields: [buyerId], references: [id])
+  title                String
+  description          String
+  categoryId           String
+  category             Category           @relation(fields: [categoryId], references: [id])
+  quantity             Int
+  unitId               String
+  unit                 MeasureUnit        @relation(fields: [unitId], references: [id])
+  isRecurring          Boolean            @default(false)
+  destinationCountryId String
+  destinationCountry   Country            @relation("RequirementDestination", fields: [destinationCountryId], references: [id])
+  destinationCity      String
+  deliveryPort         String?
+  targetBudgetMinor    BigInt?
+  budgetCurrencyId     String?
+  budgetCurrency       Currency?          @relation(fields: [budgetCurrencyId], references: [id])
+  status               RequirementStatus  @default(PENDING_REVIEW)
+  reviewedById         String?
+  reviewedAt           DateTime?
+  rejectReason         String?
+  expiresAt            DateTime                                // publishedAt/renewedAt + requirements.default_expiry_days (14)
+  renewedAt            DateTime?                               // last time buyer clicked Republish / Renew
+  renewalCount         Int                @default(0)
+  lastExpiryWarningDay Int?                                    // e.g. 4, 3, 2, 1 (prevents duplicate daily warnings)
+  images               MediaAsset[]                            // max controlled by media.max_images_per_post (5)
+  bids                 Bid[]
+  orders               Order[]
+  tickets              SupportTicket[]
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  @@index([status, createdAt])
+  @@index([status, expiresAt])                                 // supports expiry & warning notification job
+  @@index([categoryId, status])
+  @@index([buyerId])
+}
+
+model Bid {                       // [NEW] many sellers bid on one requirement
+  id                String          @id @default(uuid())
+  requirementId     String
+  requirement       Requirement     @relation(fields: [requirementId], references: [id], onDelete: Cascade)
+  businessProfileId String
+  businessProfile   BusinessProfile @relation(fields: [businessProfileId], references: [id])
+  unitPriceMinor    BigInt
+  quantity          Int
+  totalMinor        BigInt
+  currencyId        String
+  currency          Currency        @relation(fields: [currencyId], references: [id])
+  leadTimeDays      Int
+  note              String?
+  validUntil        DateTime                                  // submittedAt + bids.validity_days (5)
+  status            BidStatus       @default(SUBMITTED)
+  acceptedAt        DateTime?                                 // set when buyer accepts -> Order created immediately
+  images            MediaAsset[]                              // optional seller photos (max 5)
+  order             Order?
+  tickets           SupportTicket[]
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@unique([requirementId, businessProfileId])                 // one bid per seller per requirement
+  @@index([requirementId, status])
+  @@index([businessProfileId, status])
+}
+
+// ----------------------------------------------------------------------------
+// ORDERS, PAYMENTS, LEDGER
+// ----------------------------------------------------------------------------
+
+model Order {                     // [CHANGED] supports both DIRECT (catalog) and BID (requirement) orders
+  id                   String           @id @default(uuid())
+  source               OrderSource      @default(DIRECT)               // [NEW]
+  buyerId              String
+  buyer                User             @relation("BuyerOrders", fields: [buyerId], references: [id])
+  sellerId             String?                                          // [NEW] backfill, then make required
+  seller               BusinessProfile? @relation("SellerOrders", fields: [sellerId], references: [id])
+  requirementId        String?                                          // [NEW] populated when source = BID
+  requirement          Requirement?     @relation(fields: [requirementId], references: [id])
+  bidId                String?          @unique                         // [NEW] one order per accepted bid
+  bid                  Bid?             @relation(fields: [bidId], references: [id])
+  status               OrderStatus      @default(ORDER_PLACED)
+  currencyId           String
+  currency             Currency         @relation(fields: [currencyId], references: [id])
+  totalAmount          Decimal          @db.Decimal(14, 2)
+  cancelReason         String?                                           // [NEW]
+  cancelledByRole      Role?                                             // [NEW]
+  items                OrderItem[]                                       // populated for DIRECT orders; empty for BID orders
+  payment              Payment?
+  shipment             Shipment?
+  tickets              SupportTicket[]                                   // [NEW]
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
+
+  @@index([buyerId])
+  @@index([sellerId])
+  @@index([status])
+}
+
+model OrderItem {                 // [EXISTING] used strictly by DIRECT product orders
+  id        String  @id @default(uuid())
+  orderId   String
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId String                                                       // stays required; BID orders have 0 OrderItems
+  product   Product @relation(fields: [productId], references: [id])
+  quantity  Int
+  unitPrice Decimal @db.Decimal(14, 2)
+}
+
+model Payment {                   // [CHANGED] pays for an order OR a subscription
+  id             String               @id @default(uuid())
+  purpose        PaymentPurpose       @default(ORDER)                    // [NEW]
+  orderId        String?              @unique                            // [CHANGED] now optional
+  order          Order?               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  subscriptionId String?              @unique                            // [NEW]
+  subscription   Subscription?        @relation(fields: [subscriptionId], references: [id])
+  provider       PaymentProviderType  @default(MOCK)
+  reference      String               @unique
+  status         PaymentStatus        @default(PENDING)
+  amount         Decimal              @db.Decimal(14, 2)
+  currencyId     String
+  currency       Currency             @relation(fields: [currencyId], references: [id])
+  ledgerEntries  PaymentLedgerEntry[]
+  createdAt      DateTime             @default(now())
+  // Raw SQL in migration: CHECK (("orderId" IS NOT NULL) <> ("subscriptionId" IS NOT NULL))
+}
+
+model PaymentLedgerEntry {        // [EXISTING] append-only (trigger blocks UPDATE/DELETE)
+  id         String          @id @default(uuid())
+  paymentId  String?
+  payment    Payment?        @relation(fields: [paymentId], references: [id])
+  type       LedgerEntryType
+  amount     Decimal         @db.Decimal(14, 2)
+  currencyId String
+  currency   Currency        @relation(fields: [currencyId], references: [id])
+  reference  String          @unique
+  reason     String?
+  createdAt  DateTime        @default(now())
+
+  @@unique([reference, type])
+  @@index([paymentId])
+  @@index([currencyId])
+}
+
+// ----------------------------------------------------------------------------
+// SUBSCRIPTIONS + CONTACT UNLOCKS (fully data-driven)
+// ----------------------------------------------------------------------------
+
+model SubscriptionPlan {          // [NEW] admin-editable; Free/Basic/Premium are just rows
+  id                   String         @id @default(uuid())
+  code                 String         @unique
+  name                 String
+  description          String?
+  role                 Role?                                            // null = any role
+  priceMinor           BigInt                                           // 0 for free
+  currencyId           String
+  currency             Currency       @relation(fields: [currencyId], references: [id])
+  durationDays         Int?                                             // null = no expiry (free)
+  contactQuota         Int?                                             // null = unlimited, 0 = none
+  dailyUnlockWarnAt    Int?                                             // user warning starts; e.g. 10 on Premium
+  dailyUnlockMonitorAt Int?                                             // admin monitoring alert fires; e.g. 15 on Premium
+  dailyUnlockBlockAt   Int?                                             // auto-blocks further unlocks for the day without admin intervention; e.g. 0 Free, 3 Basic, 20 Premium
+  searchBoost          Int            @default(0)
+  isActive             Boolean        @default(true)
+  sortOrder            Int            @default(0)
+  subscriptions        Subscription[]
+  createdAt            DateTime       @default(now())
+  updatedAt            DateTime       @updatedAt
+}
+
+model Subscription {              // [NEW] snapshots plan terms at purchase
+  id                           String             @id @default(uuid())
+  userId                       String
+  user                         User               @relation(fields: [userId], references: [id])
+  planId                       String
+  plan                         SubscriptionPlan   @relation(fields: [planId], references: [id])
+  status                       SubscriptionStatus @default(PENDING_PAYMENT)
+  startsAt                     DateTime?
+  endsAt                       DateTime?
+  priceMinorSnapshot           BigInt
+  currencyId                   String
+  currency                     Currency           @relation(fields: [currencyId], references: [id])
+  durationDaysSnapshot         Int?
+  contactQuotaSnapshot         Int?
+  dailyUnlockWarnAtSnapshot    Int?
+  dailyUnlockMonitorAtSnapshot Int?
+  dailyUnlockBlockAtSnapshot   Int?
+  payment                      Payment?
+  unlocks                      ContactUnlock[]
+  createdAt                    DateTime           @default(now())
+
+  @@index([userId, status])
+  @@index([endsAt])
+}
+
+model ContactUnlock {             // [NEW] append-only ledger of revealed contacts
+  id             String        @id @default(uuid())
+  unlockerId     String
+  unlocker       User          @relation("Unlocker", fields: [unlockerId], references: [id])
+  targetUserId   String
+  target         User          @relation("UnlockTarget", fields: [targetUserId], references: [id])
+  sourceType     UnlockSource
+  sourceId       String
+  subscriptionId String
+  subscription   Subscription  @relation(fields: [subscriptionId], references: [id])
+  createdAt      DateTime      @default(now())
+
+  @@unique([unlockerId, targetUserId])                                  // re-viewing never costs a second credit
+  @@index([subscriptionId])
+  @@index([unlockerId, createdAt])                                      // daily fair-use warn/block checks against subscription snapshots
+}
+
+// ----------------------------------------------------------------------------
+// LOGISTICS (providers register themselves; platform suggests, seller/admin picks)
+// ----------------------------------------------------------------------------
+
+model LogisticsProviderProfile {  // [NEW] replaces admin-only LogisticsPartner
+  id                String            @id @default(uuid())
+  businessProfileId String?           @unique                           // null = admin-curated legacy partner
+  businessProfile   BusinessProfile?  @relation(fields: [businessProfileId], references: [id])
+  name              String
+  contactEmail      String?
+  contactPhone      String?
+  notes             String?
+  isAdminCurated    Boolean           @default(false)
+  isActive          Boolean           @default(true)
+  corridors         LogisticsCorridor[]
+  fleet             FleetEntry[]
+  shipments         Shipment[]
+  assignments       ShipmentAssignment[]
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+}
+
+model LogisticsCorridor {         // [NEW] origin -> destination routes a provider runs
+  id                   String                   @id @default(uuid())
+  providerId           String
+  provider             LogisticsProviderProfile @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  originCountryId      String
+  origin               Country                  @relation("CorridorOrigin", fields: [originCountryId], references: [id])
+  destinationCountryId String
+  destination          Country                  @relation("CorridorDestination", fields: [destinationCountryId], references: [id])
+  isActive             Boolean                  @default(true)
+
+  @@unique([providerId, originCountryId, destinationCountryId])
+  @@index([originCountryId, destinationCountryId])
+}
+
+model FleetEntry {                // [NEW]
+  id            String                   @id @default(uuid())
+  providerId    String
+  provider      LogisticsProviderProfile @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  vehicleTypeId String
+  vehicleType   VehicleType              @relation(fields: [vehicleTypeId], references: [id])
+  quantity      Int
+  maxPayloadKg  Int
+
+  @@unique([providerId, vehicleTypeId])
+}
+
+model Shipment {                  // [CHANGED] provider now points at LogisticsProviderProfile
+  id                 String                    @id @default(uuid())
+  orderId            String                    @unique
+  order              Order                     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  providerId         String?
+  provider           LogisticsProviderProfile? @relation(fields: [providerId], references: [id])
+  status             OrderStatus               @default(ORDER_PLACED)
+  assignmentDueAt    DateTime?                                          // [NEW] from setting logistics.assignment_window_hours (48)
+  lastUpdatedBy      String?
+  events             ShipmentEvent[]
+  assignments        ShipmentAssignment[]                               // [NEW]
+  tickets            SupportTicket[]                                    // [NEW]
+  updatedAt          DateTime                  @updatedAt
+  createdAt          DateTime                  @default(now())
+}
+
+model ShipmentAssignment {        // [NEW] who chose which provider, and was it a suggestion
+  id                  String                   @id @default(uuid())
+  shipmentId          String
+  shipment            Shipment                 @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  providerId          String
+  provider            LogisticsProviderProfile @relation(fields: [providerId], references: [id])
+  assignedById        String
+  assignedByRole      Role                                              // SUPPLIER normally, ADMIN after the window
+  wasSuggested        Boolean
+  corridorMatched     Boolean
+  matchScore          Int?
+  matchDetails        Json?
+  status              AssignmentStatus         @default(ACTIVE)
+  respondedAt         DateTime?
+  createdAt           DateTime                 @default(now())
+
+  @@index([shipmentId, status])
+  @@index([providerId, status])
+}
+
+model ShipmentEvent {             // [CHANGED] + actorRole (who did this step)
+  id         String      @id @default(uuid())
+  shipmentId String
+  shipment   Shipment    @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  status     OrderStatus
+  note       String?
+  actorId    String?
+  actorRole  Role?
+  createdAt  DateTime    @default(now())
+
+  @@index([shipmentId, createdAt])
+}
+
+// ----------------------------------------------------------------------------
+// TRUST & SAFETY, NOTIFICATIONS, AUDIT
+// ----------------------------------------------------------------------------
+
+model SupportTicket {             // [NEW] "report a problem" -> ticket with explicit typed FKs
+  id                 String        @id @default(uuid())
+  reporterId         String
+  reporter           User          @relation("TicketReporter", fields: [reporterId], references: [id])
+  reason             String                                             // validated against strict TICKET_REASONS constant map in packages/shared
+  description        String
+  status             TicketStatus  @default(OPEN)
+
+  // Explicit nullable foreign keys — tie a ticket to any specific entity with full DB integrity
+  // Raw SQL in migration: CHECK (num_nonnulls("orderId", "requirementId", "bidId", "productId", "shipmentId", "reportedUserId") >= 1)
+  orderId            String?
+  order              Order?        @relation(fields: [orderId], references: [id])
+  requirementId      String?
+  requirement        Requirement?  @relation(fields: [requirementId], references: [id])
+  bidId              String?
+  bid                Bid?          @relation(fields: [bidId], references: [id])
+  productId          String?
+  product            Product?      @relation(fields: [productId], references: [id])
+  shipmentId         String?
+  shipment           Shipment?     @relation(fields: [shipmentId], references: [id])
+  reportedUserId     String?
+  reportedUser       User?         @relation("TicketReportedUser", fields: [reportedUserId], references: [id])
+
+  assignedAdminId    String?
+  resolution         String?
+  firstResponseDueAt DateTime                                           // from setting tickets.first_response_hours (24)
+  resolutionDueAt    DateTime                                           // from setting tickets.resolution_hours (72)
+  resolvedAt         DateTime?
+  messages           TicketMessage[]
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  @@index([status, createdAt])
+  @@index([orderId])
+  @@index([requirementId])
+  @@index([bidId])
+  @@index([productId])
+  @@index([shipmentId])
+  @@index([reportedUserId])
+}
+
+model TicketMessage {             // [NEW]
+  id           String        @id @default(uuid())
+  ticketId     String
+  ticket       SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  authorId     String
+  body         String
+  mediaAssetId String?                                                  // optional uploaded evidence
+  mediaAsset   MediaAsset?   @relation(fields: [mediaAssetId], references: [id])
+  createdAt    DateTime      @default(now())
+
+  @@index([ticketId, createdAt])
+}
+
+model Notification {              // [NEW] in-app only (email/SMS stays out of scope)
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String                                                      // BID_RECEIVED, BID_ACCEPTED, REQUIREMENT_EXPIRING_SOON...
+  title     String
+  body      String?
+  payload   Json?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt, createdAt])
+}
+
+model AdminAuditLog {             // [EXISTING]
+  id         String   @id @default(uuid())
+  adminId    String
+  action     String
+  targetType String
+  targetId   String
+  reason     String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([adminId])
+  @@index([targetType, targetId])
+}
+
+model VerificationAccessLog {     // [EXISTING]
+  id         String   @id @default(uuid())
+  adminId    String
+  documentId String?
+  target     String?
+  createdAt  DateTime @default(now())
+
+  @@index([adminId])
+}
