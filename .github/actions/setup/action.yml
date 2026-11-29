@@ -1,0 +1,25 @@
+name: Setup workspace
+description: pnpm + Node (from .nvmrc) + frozen install + Turbo cache + optional Prisma client generation
+inputs:
+  generate-prisma:
+    description: Run `prisma generate` for apps/api after install
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v5 # reads "packageManager" from the root package.json
+    - uses: actions/setup-node@v5
+      with:
+        node-version-file: .nvmrc
+        cache: pnpm
+    - uses: actions/cache@v5
+      with:
+        path: .turbo
+        key: turbo-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
+        restore-keys: |
+          turbo-${{ runner.os }}-${{ github.job }}-
+    - run: pnpm install --frozen-lockfile
+      shell: bash
+    - if: inputs.generate-prisma == 'true'
+      run: pnpm --filter api db:generate
+      shell: bash
